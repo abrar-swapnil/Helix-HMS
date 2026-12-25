@@ -1,4 +1,4 @@
-# Render "Blueprint": New + -> Blueprint -> pick this repository.  (Free web service; you still add DATABASE_URL etc.)
+# Render "Blueprint": New + -> Blueprint -> pick this repository. (Free web service; you still add DATABASE_URL etc.)
 services:
   - type: web
     name: helix-hms
@@ -13,9 +13,7 @@ services:
       - key: STAFF_SIGNUP_CODE
         sync: false            # you type it in the Render dashboard (share it only with your staff / judges)
       - key: DATABASE_URL
-        sync: false            # mysql+pymysql://USER:PASSWORD@HOST:PORT/DBNAME   (from your hosted MySQL)
-      - key: DB_SSL_CA_PEM
-        sync: false            # the CA certificate text from your MySQL provider (needed by most hosted MySQL)
+        sync: false            # postgresql+psycopg://USER:PASSWORD@HOST:6543/DB?sslmode=require (Supabase transaction pooler)
       - key: HOSPITAL_TIMEZONE
         value: Asia/Dhaka
       - key: OTP_MODE

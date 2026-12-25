@@ -7,8 +7,11 @@ python-dotenv>=1.0               # reads backend/.env
 
 # ---- Database ----
 SQLAlchemy>=2.0,<3
-PyMySQL>=1.1,<2                # MySQL driver
-cryptography>=42               # needed by PyMySQL for MySQL 8 auth (caching_sha2_password)
+psycopg[binary]>=3.2,<4         # PostgreSQL (Supabase / any Postgres) driver - preferred
+alembic>=1.13,<2                # schema migrations (Alembic)
+# MySQL is no longer the supported production target; PyMySQL stays only if you still need it:
+# PyMySQL>=1.1,<2               # MySQL driver (legacy)
+# cryptography>=42              # needed by PyMySQL for MySQL 8 auth
 
 # ---- Security ----
 argon2-cffi>=23.1              # password hashing

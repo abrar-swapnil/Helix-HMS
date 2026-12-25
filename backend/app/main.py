@@ -55,15 +55,20 @@ async def _janitor() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    Base.metadata.create_all(engine)                        # creates missing tables (no data is inserted - the system starts empty)
+    if settings.is_sqlite:
+        # Dev/test convenience only: SQLite has no migrations workflow in the fast path.
+        # Production (Postgres/Supabase) must run `alembic upgrade head` first, otherwise
+        # the API starts against an empty database instead of silently creating one.
+        Base.metadata.create_all(engine)
     bus.bind(asyncio.get_running_loop())
     model.load()
     if settings.IS_PROD and settings.OTP_MODE == "demo":
         log.warning("OTP_MODE=demo in production: one-time codes are shown ON SCREEN, so OTP is NOT real two-factor security. "
                     "Fine for a public demo; set OTP_MODE=twilio (and TWILIO_*) before real use.")
     task = asyncio.create_task(_janitor())
-    log.info("Helix HMS started (env=%s, db=%s, priority engine=%s)", settings.APP_ENV,
-             "sqlite" if settings.is_sqlite else "mysql", model.info["engine"])
+    log.info("Helix HMS started (env=%s, db=%s, schema=%s, priority engine=%s)", settings.APP_ENV,
+             "sqlite" if settings.is_sqlite else "postgres" if settings.is_postgres else "mysql",
+             model.info["engine"])
     yield
     task.cancel()
 

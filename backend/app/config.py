@@ -41,11 +41,13 @@ class Settings:
     IS_PROD: bool = APP_ENV == "production"
 
     # ------------------------------------------------------------------ database
-    # MySQL example: mysql+pymysql://user:password@localhost:3306/helix_hms
+    # PostgreSQL example (Supabase transaction pooler, port 6543):
+    #   postgresql+psycopg://USER:PASSWORD@HOST:6543/helix_hms?sslmode=require
     # If DATABASE_URL is not set (development only) we fall back to a local SQLite file so the
-    # app still starts - but the project is designed for MySQL, so set DATABASE_URL.
+    # app still starts - but for the real setup set DATABASE_URL to Postgres.
     DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
-    # Hosted MySQL (Aiven, TiDB Cloud, Railway ...) usually REQUIRES an encrypted connection:
+    # Managed servers usually REQUIRE an encrypted connection: sslmode=require in the URL, or
+    # (rarely) a CA file:
     #   DB_SSL_CA=/path/to/ca.pem   verify the server with the provider's CA certificate file, or
     #   DB_SSL=true                 encrypt and verify using the operating system's trusted CAs
     DB_SSL_CA: str = os.getenv("DB_SSL_CA", "").strip()
@@ -103,12 +105,19 @@ class Settings:
 
     def finalize(self) -> "Settings":
         """Validate + fill defaults. Called once at import time."""
+        # Accept the plain URLs Supabase / Postgres providers hand out (`postgresql://...` or
+        # `postgres://...`) and use the psycopg 3 driver this app ships with.
+        for prefix in ("postgresql://", "postgres://"):
+            if self.DATABASE_URL.startswith(prefix):
+                self.DATABASE_URL = "postgresql+psycopg://" + self.DATABASE_URL[len(prefix):]
+                break
+
         if not self.DATABASE_URL:
             if self.IS_PROD:
                 raise RuntimeError("DATABASE_URL must be set when APP_ENV=production")
             self.DATABASE_URL = f"sqlite:///{BASE_DIR / 'helix_dev.sqlite3'}"
             print("[config] DATABASE_URL not set -> using local SQLite file (development only). "
-                  "Set DATABASE_URL to your MySQL server for the real setup.", file=sys.stderr)
+                  "Set DATABASE_URL to your PostgreSQL (Supabase) server for the real setup.", file=sys.stderr)
 
         if not self.JWT_SECRET:
             if self.IS_PROD:
@@ -134,8 +143,6 @@ class Settings:
             with os.fdopen(fd, "w") as fh:
                 fh.write(self.DB_SSL_CA_PEM + "\n")
             self.DB_SSL_CA = path
-        if self.DATABASE_URL.startswith("mysql") and "charset=" not in self.DATABASE_URL:
-            self.DATABASE_URL += ("&" if "?" in self.DATABASE_URL else "?") + "charset=utf8mb4"
         return self
 
     @property
@@ -145,6 +152,10 @@ class Settings:
     @property
     def is_sqlite(self) -> bool:
         return self.DATABASE_URL.startswith("sqlite")
+
+    @property
+    def is_postgres(self) -> bool:
+        return self.DATABASE_URL.startswith("postgres")
 
 
 settings = Settings().finalize()

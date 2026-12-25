@@ -1,33 +1,21 @@
-# Run everything (MySQL + the app) with ONE command:   docker compose up --build
-# then open http://localhost:8000.   Settings come from the file  .env  next to this one (copy .env.docker.example).
+# Run the app (and optionally Ollama) with ONE command. The database is Supabase/Postgres, reached
+# with DATABASE_URL from this file (or from environment / a secret store).
+#   copy .env.docker.example .env   ->  fill in DATABASE_URL  ->  docker compose up --build
+# then open http://localhost:8000.
+#
+# There is NO db service: the app connects to Supabase over the internet (TLS required).
+# Keep ONE app replica: live updates (SSE) and OTP/login lockout state live in process memory.
 services:
-  db:
-    image: mysql:8.4
-    restart: unless-stopped
-    environment:
-      MYSQL_DATABASE: helix_hms
-      MYSQL_USER: helix
-      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?set MYSQL_PASSWORD in .env}
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?set MYSQL_ROOT_PASSWORD in .env}
-    volumes:
-      - dbdata:/var/lib/mysql
-    healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD}"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
-
   app:
     build: .
     restart: unless-stopped
-    depends_on:
-      db:
-        condition: service_healthy
     ports:
       - "8000:8000"
     environment:
       APP_ENV: ${APP_ENV:-development}
-      DATABASE_URL: mysql+pymysql://helix:${MYSQL_PASSWORD}@db:3306/helix_hms
+      # Supabase transaction pooler URL (port 6543) with ?sslmode=require; URL-encode the password.
+      # e.g. postgresql+psycopg://postgres.PROJECTREF:PASSWORD@aws-0-region.pooler.supabase.com:6543/postgres?sslmode=require
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env (Supabase pooler)}
       JWT_SECRET: ${JWT_SECRET:-}
       STAFF_SIGNUP_CODE: ${STAFF_SIGNUP_CODE:-}
       OTP_MODE: ${OTP_MODE:-demo}
@@ -40,7 +28,6 @@ services:
       - "host.docker.internal:host-gateway"
 
   # Optional: run Ollama inside Docker too:   docker compose --profile ollama up --build
-  # (then:  docker compose exec ollama ollama pull llama3.2   and set OLLAMA_BASE_URL=http://ollama:11434)
   ollama:
     profiles: ["ollama"]
     image: ollama/ollama
@@ -49,5 +36,4 @@ services:
       - ollama:/root/.ollama
 
 volumes:
-  dbdata:
   ollama:

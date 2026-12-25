@@ -13,6 +13,15 @@ jobs:
       - run: pip install -r backend/requirements-dev.txt
       - run: python -m pytest -q
         working-directory: backend
+      # schema drift guard: the checked-in migrations must match models.py on Postgres
+      - run: |
+          python -m pip install -q "psycopg[binary]>=3.2" "alembic>=1.13"
+          docker run --rm -d --name pg -e POSTGRES_PASSWORD=postgres -p 55432:5432 postgres:16
+          for i in $(seq 1 30); do pg_isready -h 127.0.0.1 -p 55432 && break; sleep 1; done
+          export DATABASE_URL="postgresql+psycopg://postgres:postgres@127.0.0.1:55432/postgres"
+          alembic -x db_url=$DATABASE_URL upgrade head
+          python scripts/drift_check.py
+        working-directory: backend
   frontend:
     runs-on: ubuntu-latest
     steps:

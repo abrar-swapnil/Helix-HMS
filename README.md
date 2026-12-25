@@ -124,8 +124,59 @@ pytest                              # 43 tests, uses a temporary SQLite file
 To run them on MySQL use an **empty database whose name contains "test"** (the tests wipe it; the suite refuses otherwise):
 `set HELIX_TEST_DATABASE_URL=mysql+pymysql://helix:pw@localhost:3306/helix_test` then `pytest`.
 
----
-## 2. Put it on GitHub
+## 1b. Moving the database to Supabase (PostgreSQL)
+
+The app now runs on **PostgreSQL** (Supabase recommended) with **Alembic** migrations. Supabase Auth is **not** used: the app keeps its own Argon2 + JWT-cookie auth, and documents stay in the database (`bytea`), so there is no Storage dependency. Live updates stay in-process, so the API runs as **one worker**.
+
+### Why it changed
+MySQL worked, but it is a hosted-managed dependency and its blob/`MEDIUMTEXT` types are non-portable. PostgreSQL via Supabase removes that, gives TLS + backups + a pooled connection for free, and the schema is now dialect-neutral (`bytea`, `text`, `JSON`, naive `timestamp without time zone`).
+
+### 1. Supabase project + connection string
+1. Create a Supabase project (database name `postgres`; create a separate `helix_test` database for the test run if you want one).
+2. **Project Settings -> Database -> Connection pooling -> Transaction** (port **6543**). Copy the URL. For local/admin work the direct connection (port **5432**, `db.<ref>.supabase.co`) is fine if your network allows IPv6; many hosts cannot reach it.
+3. Build the URL (URL-encode the password: `@`→`%40`, `#`→`%23`, `/`→`%2F`):
+   `postgresql+psycopg://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require`
+   (`psycopg` is the driver installed in `requirements.txt`.)
+4. `sslmode=require` is mandatory through the pooler. Keep secrets out of git (`.env` is ignored).
+
+### 2. Apply the schema (never `create_all` on Postgres)
+```powershell
+cd backend
+# set DATABASE_URL to the Supabase pooler URL in .env first
+alembic upgrade head          # creates the 7 tables + indexes (initial revision dae106f92620)
+alembic current               # should print dae106f92620 (head)
+alembic downgrade base        # only for a throwaway DB - drops everything
+```
+The API no longer calls `create_all` on Postgres; that is intentional so a missing migration fails loudly instead of silently diverging. `create_all` is kept only for the SQLite dev fallback. In Docker the image runs `alembic upgrade head` at build time (pass `DATABASE_URL` as a build/start secret).
+
+### 3. Move existing MySQL data (one-off, maintenance window)
+```powershell
+cd backend
+$env:HELIX_SOURCE_DATABASE_URL = "mysql+pymysql://helix:pw@localhost:3306/helix_hms"
+$env:HELIX_TARGET_DATABASE_URL = "postgresql+psycopg://...:6543/postgres?sslmode=require"
+.\venv\Scripts\python scripts\migrate_data.py
+.\venv\Scripts\python scripts\migrate_data.py --verify-only    # compares counts + max ids
+```
+Order: users → doctors → patients → rooms → appointments → medical_documents (blobs streamed in chunks, not loaded into memory) → otp_challenges. Explicit ids are preserved (so links/reassignments survive) and every sequence is then `setval` past `max(id)` — otherwise the next insert would collide on the PK. Verify with the printed `OK`/`MISMATCH` lines, then spot-check: document upload/download (byte round-trip), one login per role, queue order, and a doctor reassignment. Keep the MySQL source read-only until you are satisfied. If you prefer a native tool, `pgloader` can do the same, but it does not reset sequences the way the script does.
+
+### 4. Run and test against Postgres
+- App: set `DATABASE_URL` to the Supabase URL and start one worker (`uvicorn app.main:app --workers 1`); the startup log shows `db=postgres`.
+- Full suite on Postgres: create a **test** database (name must contain `test`, the suite refuses otherwise) and run
+  `$env:HELIX_TEST_DATABASE_URL = "postgresql+psycopg://.../helix_test?sslmode=require"; pytest`
+  (tests drop/create all tables, so use a throwaway DB).
+- CI/regression: the default SQLite suite (43 tests) still runs unchanged and guards portable-schema edits.
+
+### 5. Deployment (one FastAPI service + Supabase)
+- `render.yaml` / `docker-compose.yml` now expect `DATABASE_URL` (Supabase pooler, `?sslmode=require`) instead of a MySQL `db` service. Keep `--workers 1`: SSE, OTP challenges and login lockout are in memory, so two replicas would silently break live updates.
+- Secrets: `JWT_SECRET`, `STAFF_SIGNUP_CODE`, `DATABASE_URL` (and `TWILIO_*` if used) come from the host's secret store, never the repo.
+- Supabase's pooler handles many app instances; the app pool is small (`pool_size=5, max_overflow=5`) and `pool_pre_ping` reconnects after idle drops.
+
+### 6. Troubleshooting (Postgres)
+* `password authentication failed` / `SSL required` - use the pooler URL with `?sslmode=require` and URL-encode the password; direct 5432 may be blocked on some networks.
+* `relation "users" does not exist` on first start - you skipped `alembic upgrade head`.
+* `duplicate key value violates unique constraint ..._pkey` after a data load - sequences were not reset; re-run the migration script (it is idempotent) or `select setval(pg_get_serial_sequence('<table>','id'), (select max(id) from <table>))`.
+* OperationalError under load / on idle - `pool_pre_ping` handles it; if it persists, lower `pool_size`.
+* Still on MySQL somewhere? `database.py` keeps a legacy MySQL branch and `PyMySQL` is commented out in `requirements.txt`; re-enable both if you must support it.
 ```powershell
 cd helix-hms          # the folder that contains backend/ and frontend/
 git init
@@ -141,30 +192,34 @@ Never commit `.env` (passwords, secrets). GitHub Actions (`.github/workflows/ci.
 ---
 ## 3. Host it so anyone with the link can use it
 
-The app is **one web service** (the Python server also serves the React build) plus **one MySQL database**.
+The app is **one web service** (the Python server also serves the React build) plus **one PostgreSQL database** (Supabase). Full step-by-step guide: **[docs/DEPLOY.md](docs/DEPLOY.md)**. See [section 1b](#1b-moving-the-database-to-supabase-postgresql) for local Supabase setup and the MySQL → Postgres data move.
 
-### Option A - Render (app) + Aiven (MySQL), both with free tiers
-Free-tier terms change - check their pages. When this was written: Render's free web service **sleeps after 15 minutes without traffic** (the next visit takes up to a minute to wake), has an ephemeral disk (fine - files are stored in MySQL) and a monthly hours limit; Aiven's free MySQL is 1 GB, no card, and may be powered off if unused.
+### Option A - GitHub + Supabase (PostgreSQL) + Render (Docker app), free tiers
+Free-tier terms change - check their pages. When this was written: Render's free web service **sleeps after 15 minutes without traffic** (the next visit takes up to a minute to wake), has an ephemeral disk (fine - data lives in Supabase) and a monthly hours limit; Supabase's free tier pauses inactive projects after ~1 week of inactivity (the first visit wakes it, and it may need restoring if paused for longer).
 
-1. **Aiven**: create a free MySQL service. From its page copy the connection details and download the **CA certificate**.
-   Your URL becomes `mysql+pymysql://USER:PASSWORD@HOST:PORT/DBNAME` (change the scheme from `mysql://` to `mysql+pymysql://` and drop any `?ssl-mode=...`).
-2. **Render**: *New + -> Web Service* -> your GitHub repo -> **Runtime: Docker** -> instance type **Free**. (Or *New + -> Blueprint*; `render.yaml` is included.) Environment variables:
+1. **Supabase**: create a project. From *Settings -> Database -> Connection pooling* copy the **session pooler** (port 5432) or **transaction pooler** (port 6543) URL and use it as `DATABASE_URL` (`postgresql+psycopg://...?sslmode=require`; plain `postgresql://` is also accepted and rewritten). Apply the schema yourself (`alembic upgrade head`) or let the container do it at start.
+2. **GitHub**: push the repo (`.env` is gitignored). CI runs tests, the Postgres drift check and the frontend build.
+3. **Render**: *New + -> Web Service* -> your GitHub repo -> **Runtime: Docker** -> instance type **Free**. (Or *New + -> Blueprint*; `render.yaml` is included.) Environment variables:
 
    | Variable | Value |
    |---|---|
    | `APP_ENV` | `production` |
-   | `DATABASE_URL` | the URL from step 1 |
-   | `DB_SSL_CA_PEM` | the CA certificate text (newlines may be pasted as `\n`) |
+   | `DATABASE_URL` | the Supabase URL (`postgresql+psycopg://...:5432/postgres?sslmode=require` or `:6543`) |
    | `JWT_SECRET` | 64 random characters: `python -c "import secrets; print(secrets.token_hex(32))"` |
-   | `STAFF_SIGNUP_CODE` | a code only your team/judges know |
+   | `STAFF_SIGNUP_CODE` | a code only your team/judges know (required in production) |
+   | `OTP_MODE` | `demo` (code shown on screen) or `twilio` + `TWILIO_*` for real SMS |
    | `HOSPITAL_TIMEZONE`, `EMERGENCY_NUMBER`, ... | see `.env.example` |
-3. Deploy. In production the server **refuses to start** without `JWT_SECRET` and `STAFF_SIGNUP_CODE` (so you cannot accidentally publish an app where anyone can register as admin).
-4. Share the Render URL. **Before a demo, open it once** to wake it, and check the Aiven service is running.
 
-### Option B - your own server / VPS with Docker
+   The Docker start command runs `alembic upgrade head` first, then starts the API with **one worker** (`--workers 1`). If the DB is unreachable or a migration fails, the container exits instead of serving a broken app. In production the server **refuses to start** without `JWT_SECRET` and `STAFF_SIGNUP_CODE`.
+4. Share the Render URL - that single URL already serves the React app. **Before a demo, open it once** to wake it.
+
+### Option B - Vercel frontend only (optional) + Render backend
+See **[docs/DEPLOY.md](docs/DEPLOY.md)** section 4. Import the repo in Vercel with Root Directory `frontend` (Vite, `npm run build`, output `dist`, Node 22); `frontend/vercel.json` rewrites `/api/*` to `https://helix-hms.onrender.com/api/*` (update if your Render service name differs). Vercel cannot host the FastAPI backend itself (SSE, OTP/lockout state and the janitor need one persistent process). If the rewrite buffers live updates, use the Render URL directly.
+
+### Option C - your own server / VPS with Docker
 ```bash
-cp .env.docker.example .env      # edit the passwords; for the internet also set APP_ENV=production, JWT_SECRET, STAFF_SIGNUP_CODE
-docker compose up --build        # app on :8000 (+ MySQL). Put HTTPS (Caddy / Nginx / Cloudflare) in front.
+cp .env.docker.example .env      # edit DATABASE_URL; for the internet also set APP_ENV=production, JWT_SECRET, STAFF_SIGNUP_CODE
+docker compose up --build        # app on :8000; put HTTPS (Caddy / Nginx / Cloudflare) in front
 ```
 
 ### The chatbot when hosted
@@ -179,8 +234,8 @@ In place: Argon2 password hashing, HttpOnly + SameSite session cookie (HTTPS-onl
 * **This is a demo / learning project - do not store real patient data in it.** It is not HIPAA/GDPR-compliant: no audit log, no encryption of stored documents beyond what your database host provides, no data-retention or consent features, no password-reset or email verification.
 * `OTP_MODE=demo` shows the code on screen, so it is **not** two-factor security. Set `OTP_MODE=twilio` for real SMS (the Twilio call is written but I could not test it without an account).
 * The AI model is trained on synthetic data and is **not clinically validated** (see docs/AI_MODEL.md).
-* No database migrations: after changing `models.py`, existing tables are not altered (add Alembic, or recreate the DB while developing).
-* One server process only (live updates and lockouts are in memory).
+* Alembic migrations drift check and the full suite were run on SQLite and the PostgreSQL SQL is rendered/checked in CI; a live Supabase/Render/Vercel deployment has not been exercised from this environment (no Postgres/Docker available locally). Follow [docs/DEPLOY.md](docs/DEPLOY.md) and the post-deploy checklist there.
+* One server process only (live updates and lockouts are in memory). Run `uvicorn ... --workers 1`; scaling to more workers needs Redis pub/sub (SSE) and a shared OTP/lockout store.
 
 ## What was and was not tested
 **Tested:** 43 automated tests (all four roles, permissions, queue ordering, waiting time, reassignment, documents, chatbot, AI model properties) passing on SQLite, MariaDB 10.11 (MySQL-compatible), MariaDB over TLS, Python 3.10 and 3.12; a clean `pip install` and `npm ci`; the type-check and production build; a real-browser run of the complete 4-role scenario on MariaDB with no console or CSP errors (screens compared with your original); the Ollama integration against a fake server speaking its protocol; memory use about 250 MB.
@@ -192,4 +247,5 @@ In place: Argon2 password hashing, HttpOnly + SameSite session cookie (HTTPS-onl
 * Session lost on every refresh in development - `.env` has no `JWT_SECRET`, so a new one is generated at each restart; set one.
 * Port 8000 busy - `uvicorn app.main:app --port 8001` (and set `BACKEND_URL=http://127.0.0.1:8001` before `npm run dev`).
 * MySQL 5.7 only: uploads fail above 4 MB unless `max_allowed_packet` is raised.
+* `InvalidRequestError: This connection is closed` / `Connection refused` right after deploy - the Supabase pooler dropped idle connections; wait a moment and retry (the app reconnects with `pool_pre_ping`). If it repeats, check the pooler is in *Transaction* mode and `sslmode=require` is set.
 * Wrong "today" / slot times - set `HOSPITAL_TIMEZONE` to your IANA timezone.

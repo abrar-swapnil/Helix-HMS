@@ -19,13 +19,12 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (JSON, Boolean, Date, DateTime, Float, ForeignKey, Index, Integer, LargeBinary, String, Text,
                         Time, UniqueConstraint)
-from sqlalchemy.dialects.mysql import LONGBLOB, MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
 
-BigBlob = LargeBinary().with_variant(LONGBLOB(), "mysql")
-BigText = Text().with_variant(MEDIUMTEXT(), "mysql")
+BigBlob = LargeBinary()
+BigText = Text()
 
 
 def utcnow() -> datetime:
